@@ -20,45 +20,54 @@ require 'riddl/server'
 require 'json'
 require 'date'
 require 'fileutils'
-require 'shellwords'
+require 'open3'
 require 'xml/smart'
-require 'systemu'
 
 module CPEE
   module History
     SERVER = File.expand_path(File.join(__dir__,'implementation.xml'))
+    GIT_LOCK = Mutex.new
+
+    def self::git_init(history) #{{{
+      # history has to be a repository of its own, one around it (e.g. the code
+      # of this service) does not count
+      root = File.realpath(history)
+      top, status = Open3.capture2e('git', 'rev-parse', '--show-toplevel', chdir: root)
+      return if status.success? && top.strip == root
+      Open3.capture2e('git', 'init', '-q', chdir: root)
+      Open3.capture2e('git', 'add', '-A', chdir: root)
+      Open3.capture2e('git', '-c', 'user.name=E. L. Brown', '-c', 'user.email=dev@null.com', 'commit', '-q', '--allow-empty', '-m', 'initial', chdir: root)
+      puts "➡ History directory #{root} is now a git repository"
+    end #}}}
 
     module Util #{{{
       def git_commit(history,new,author)
-        rp = File.realpath(history)
-        crb = File.join(__dir__,'commands','commit.rb')
-        system 'ruby ' + crb + ' ' + [rp, new, author].shelljoin + ' &'
+        # commits in the background, no shell
+        root = File.realpath(history)
+        Thread.new do
+          GIT_LOCK.synchronize do
+            Open3.capture2e('git','add','-A','--',new,chdir: root)
+            Open3.capture2e('git','-c','user.name=' + author,'-c','user.email=dev@null.com','commit','-q','-m',author + ' modified ' + new,'--',new,chdir: root)
+          end
+        rescue => e
+          warn 'git commit of ' + new + ' failed: ' + e.message
+        end
       end
 
       def get_commits(history,path)
-        rp = File.realpath(history)
-        crb = File.join(__dir__,'commands','log.rb')
-        res = systemu('ruby ' + crb + ' ' + [rp, path].shelljoin())
-        commits = []
-        dates = []
-        res[1].split("\n").each() { |line|
-          match_commit = line.match(/commit (.*)/)
-          if(match_commit.nil?().!()) then
-            commits.push({:uuid => match_commit[1]})
-          end
-          match_date = line.match(/Date:   (.*)/)
-          if(match_date.nil?().!()) then
-            commits.last()[:time] = DateTime.parse(match_date[1])
-          end
-        }
-        return commits
+        out, status = Open3.capture2('git','log','--format=%H %aI','--',path,chdir: File.realpath(history))
+        return [] unless status.success?
+        out.split("\n").map do |line|
+          uuid, time = line.split(' ',2)
+          { :uuid => uuid, :time => DateTime.parse(time) }
+        end
       end
 
       def get_file_in_commit(history,path,commit)
-        rp = File.realpath(history)
-        crb = File.join(__dir__,'commands','show.rb')
-        res = systemu('ruby ' + crb + ' ' + [rp, path,commit].shelljoin())
-        return res[1]
+        # empty string if the file does not exist in that commit
+        return '' unless commit =~ /\A[0-9a-f]{4,64}\z/
+        out, _, status = Open3.capture3('git','show',commit + ':' + path,chdir: File.realpath(history))
+        status.success? ? out : ''
       end
 
 
@@ -140,7 +149,7 @@ module CPEE
         commit = @r[-2]
         instance = @r[-4]
         file_content = get_file_in_commit(history,File.join(instance,file),commit)
-        ret = file_content != "\n" ? XML::Smart.string(file_content) : XML::Smart.string("<#{file}></#{file}>")
+        ret = !file_content.strip.empty? ? XML::Smart.string(file_content) : XML::Smart.string("<#{file}></#{file}>")
         return Riddl::Parameter::Complex.new("xml","application/xml",ret.to_s())
       end
     end #}}}
@@ -155,10 +164,10 @@ module CPEE
         dataelements = get_file_in_commit(history,File.join(instance,'dataelements'),commit)
         endpoints = get_file_in_commit(history,File.join(instance,'endpoints'),commit)
         attributes = get_file_in_commit(history,File.join(instance,'attributes'),commit)
-        description_xml = description != "\n" ? XML::Smart.string(description) : XML::Smart.string('<description xmlns="http://cpee.org/ns/description/1.0"></description>')
-        dataelements_xml = dataelements != "\n" ? XML::Smart.string(dataelements) : XML::Smart.string('<dataelements></dataelements>')
-        endpoints_xml = endpoints != "\n" ? XML::Smart.string(endpoints) : XML::Smart.string('<endpoints></endpoints>')
-        attributes_xml = attributes != "\n" ? XML::Smart.string(attributes) : XML::Smart.string('<attributes></attributes>')
+        description_xml = !description.strip.empty? ? XML::Smart.string(description) : XML::Smart.string('<description xmlns="http://cpee.org/ns/description/1.0"></description>')
+        dataelements_xml = !dataelements.strip.empty? ? XML::Smart.string(dataelements) : XML::Smart.string('<dataelements></dataelements>')
+        endpoints_xml = !endpoints.strip.empty? ? XML::Smart.string(endpoints) : XML::Smart.string('<endpoints></endpoints>')
+        attributes_xml = !attributes.strip.empty? ? XML::Smart.string(attributes) : XML::Smart.string('<attributes></attributes>')
         testset = XML::Smart.string(File.read(File.join(__dir__,'testset_skeleton.xml')))
         testset.register_namespace(:properties,'http://cpee.org/ns/properties/2.0')
         testset.register_namespace(:description,'http://cpee.org/ns/description/1.0')
@@ -177,6 +186,10 @@ module CPEE
       FileUtils.mkdir_p opts[:history_dir]
 
       Proc.new do
+        startup do
+          CPEE::History::git_init(opts[:history_dir])
+        end
+
         on resource do
           run SaveFromCpeeStream, opts if post
           on resource 'instances' do

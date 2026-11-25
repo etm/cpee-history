@@ -22,5 +22,4 @@ Gem::Specification.new do |s|
 
   s.add_runtime_dependency 'riddl', '~> 1.0'
   s.add_runtime_dependency 'xml-smart', '~> 0.4'
-  s.add_runtime_dependency 'systemu'
 end
