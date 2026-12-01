@@ -16,6 +16,7 @@
       <resource relative="[a-zA-Z\d_-]+">
         <resource relative="commits">
           <get out="json"/>
+          <sse/>
           <resource relative="[a-zA-Z\d_-]+">
             <resource relative="description">
               <get out="xml"/>

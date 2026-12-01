@@ -27,6 +27,19 @@ module CPEE
   module History
     SERVER = File.expand_path(File.join(__dir__,'implementation.xml'))
     GIT_LOCK = Mutex.new
+    CONNECTIONS = {}
+    CONNECTIONS_LOCK = Mutex.new
+
+    def self::notify(uuid) #{{{
+      CONNECTIONS_LOCK.synchronize do
+        CONNECTIONS.fetch(uuid,[]).each { |c| c.send('commit') }
+      end
+    end #}}}
+    def self::heartbeat #{{{
+      CONNECTIONS_LOCK.synchronize do
+        CONNECTIONS.each_value { |cs| cs.each { |c| c.send_with_id('','heartbeat') } }
+      end
+    end #}}}
 
     def self::git_init(history) #{{{
       # history has to be a repository of its own, one around it (e.g. the code
@@ -41,13 +54,14 @@ module CPEE
     end #}}}
 
     module Util #{{{
-      def git_commit(history,new,author)
+      def git_commit(history,new,author,message)
         # commits in the background, no shell
         root = File.realpath(history)
         Thread.new do
           GIT_LOCK.synchronize do
             Open3.capture2e('git','add','-A','--',new,chdir: root)
-            Open3.capture2e('git','-c','user.name=' + author,'-c','user.email=dev@null.com','commit','-q','-m',author + ' modified ' + new,'--',new,chdir: root)
+            _, status = Open3.capture2e('git','-c','user.name=' + author,'-c','user.email=dev@null.com','commit','-q','-m',message,'--',new,chdir: root)
+            CPEE::History::notify(new.split('/').first) if status.success?
           end
         rescue => e
           warn 'git commit of ' + new + ' failed: ' + e.message
@@ -55,11 +69,11 @@ module CPEE
       end
 
       def get_commits(history,path)
-        out, status = Open3.capture2('git','log','--format=%H %aI','--',path,chdir: File.realpath(history))
+        out, status = Open3.capture2('git','log','--format=%H%x09%aI%x09%s','--',path,chdir: File.realpath(history))
         return [] unless status.success?
         out.split("\n").map do |line|
-          uuid, time = line.split(' ',2)
-          { :uuid => uuid, :time => DateTime.parse(time) }
+          uuid, time, message = line.split("\t",3)
+          { :uuid => uuid, :time => DateTime.parse(time), :message => message.to_s }
         end
       end
 
@@ -74,9 +88,30 @@ module CPEE
       def hash_to_xml(hash,root_name)
         doc = XML::Smart.string("<#{root_name}></#{root_name}>")
         hash.each() { |k,v|
-          doc.root().append(XML::Smart.string("<#{k}>#{v}</#{k}>").root())
+          begin
+            doc.root().append(XML::Smart.string("<#{k}>#{v}</#{k}>").root())
+          rescue
+            doc.root().add(k.to_s,v.to_s)
+          end
         }
         return doc
+      end
+
+      def changes_message(filename,doc,what)
+        old = if File.exist?(filename) && !File.zero?(filename)
+          XML::Smart.string(File.read(filename)).root().find('*').map { |e| [e.qname.name, e.dump] }.to_h
+        else
+          {}
+        end
+        new = doc.root().find('*').map { |e| [e.qname.name, e.dump] }.to_h
+        parts = []
+        changed = new.keys.select { |k| old.key?(k) && old[k] != new[k] }
+        added = new.keys - old.keys
+        removed = old.keys - new.keys
+        parts << 'changed: ' + changed.join(', ') if changed.any?
+        parts << 'added: ' + added.join(', ') if added.any?
+        parts << 'removed: ' + removed.join(', ') if removed.any?
+        parts.empty? ? nil : what + ' ' + parts.join('; ')
       end
     end #}}}
 
@@ -99,25 +134,26 @@ module CPEE
 
         to_write = nil
         filename = nil
+        message = nil
         if(type == 'event' && topic == 'description' && (event == 'change')) then
+          dslx = content['content']['dslx'].to_s
+          message = XML::Smart.string(dslx).root().attributes['change'] unless dslx.strip.empty?
+          message = 'description changed' if message.nil? || message.strip.empty?
           to_write = XML::Smart.string(content['content']['description'])
+          to_write.root().attributes.delete_at!('change')
           filename = File.join(@a[0][:history_dir],uuid,'description')
-        elsif(type == 'event' && topic == 'dataelements' && event == 'modify') then
-          to_write = hash_to_xml(content['content']['values'],'dataelements')
-          filename = File.join(@a[0][:history_dir],uuid,'dataelements')
-        elsif(type == 'event' && topic == 'endpoints' && event == 'modify') then
-          to_write = hash_to_xml(content['content']['values'],'endpoints')
-          filename = File.join(@a[0][:history_dir],uuid,'endpoints')
-        elsif(type == 'event' && topic == 'attributes' && event == 'modify') then
-          to_write = hash_to_xml(content['content']['values'],'attributes')
-          filename = File.join(@a[0][:history_dir],uuid,'attributes')
+        elsif(type == 'event' && ['dataelements','endpoints','attributes'].include?(topic) && event == 'modify') then
+          filename = File.join(@a[0][:history_dir],uuid,topic)
+          to_write = hash_to_xml(content['content']['values'],topic)
+          message = changes_message(filename,to_write,topic)
+          to_write = nil if message.nil?
         end
         if(to_write.nil?().!() && filename.nil?().!()) then
           File.write(filename,to_write)
           history = filename.split('/')[0..-3].join('/')
           new = filename.split('/')[-2..-1].join('/')
           author = 'E. L. Brown'
-          git_commit(history,new,author)
+          git_commit(history,new,author,message)
           return Riddl::Parameter::Complex.new("json","application/json",{:updated_file => filename}.to_json())
         else
           return Riddl::Parameter::Complex.new("json","application/json",{:error => 'no file or to_write'}.to_json())
@@ -138,6 +174,23 @@ module CPEE
         history = @a[0][:history_dir]
         commits = get_commits(history,@r[-2])
         return Riddl::Parameter::Complex.new("json","application/json",{:commits => commits}.to_json())
+      end
+    end #}}}
+
+    class CommitsSSE < Riddl::SSEImplementation #{{{
+      def onopen
+        @uuid = @r[-2]
+        CONNECTIONS_LOCK.synchronize do
+          (CONNECTIONS[@uuid] ||= []) << self
+        end
+        true
+      end
+
+      def onclose
+        CONNECTIONS_LOCK.synchronize do
+          CONNECTIONS[@uuid]&.delete(self)
+          CONNECTIONS.delete(@uuid) if CONNECTIONS[@uuid]&.empty?
+        end
       end
     end #}}}
 
@@ -190,6 +243,13 @@ module CPEE
           CPEE::History::git_init(opts[:history_dir])
         end
 
+        parallel do
+          loop do
+            CPEE::History::heartbeat
+            sleep 15
+          end
+        end
+
         on resource do
           run SaveFromCpeeStream, opts if post
           on resource 'instances' do
@@ -197,6 +257,7 @@ module CPEE
             on resource '[a-zA-Z\d_-]+' do
               on resource 'commits' do
                 run GetCommits, opts if get
+                run CommitsSSE, opts if sse
                 on resource '[a-zA-Z\d_-]+' do
                   on resource 'description' do
                     run GetFile, opts if get

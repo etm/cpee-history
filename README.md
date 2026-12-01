@@ -10,7 +10,8 @@ Resources:
 ```
 POST /                                             # engine event stream (type, topic, event, notification)
 GET  /instances                                    # list of instance uuids
-GET  /instances/{uuid}/commits                     # commits of an instance
+GET  /instances/{uuid}/commits                     # commits of an instance (uuid, time, message)
+SSE  /instances/{uuid}/commits                     # a "commit" message after every new commit of the instance
 GET  /instances/{uuid}/commits/{commit}/description
 GET  /instances/{uuid}/commits/{commit}/dataelements
 GET  /instances/{uuid}/commits/{commit}/endpoints
