@@ -1,6 +1,6 @@
 Gem::Specification.new do |s|
   s.name             = "cpee-history"
-  s.version          = "1.1.0"
+  s.version          = "1.2.0"
   s.platform         = Gem::Platform::RUBY
   s.license          = "GPL-3.0-or-later"
   s.summary          = "History (versioned instance models) service for the cloud process execution engine (cpee.org)"
@@ -15,7 +15,7 @@ Gem::Specification.new do |s|
 
   s.required_ruby_version = '>=2.4.0'
 
-  s.authors          = ['Juergen eTM Mangler']
+  s.authors          = ['Matthias Ehrendorfer','Juergen eTM Mangler']
 
   s.email            = 'juergen.mangler@gmail.com'
   s.homepage         = 'http://cpee.org/'
