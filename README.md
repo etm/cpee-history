@@ -4,6 +4,7 @@ A history service for the cloud process execution engine (cpee.org), built
 with [riddl](https://github.com/etm/riddl). It receives change events from
 the engine and stores description, dataelements, endpoints and attributes of
 every instance in a git repository, so that older versions can be retrieved.
+Every instance has its own repository (`history/{uuid}/.git`).
 
 Resources:
 
@@ -38,7 +39,7 @@ automatically on startup:
 ```
 
 * `history_dir` — directory (relative to the daemon script) holding the git
-  repository with the instance histories. Defaults to `history`.
+  repositories with the instance histories. Defaults to `history`.
 
 Options can also be overridden on the command line:
 
